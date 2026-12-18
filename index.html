@@ -1,0 +1,677 @@
+npm create vite@latest deepx -- --template react-ts
+cd deepx
+npm install @supabase/supabase-js react-router-dom
+npm install -D tailwindcss postcss autoprefixer
+npx tailwindcss init -p
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        cosmic: { bg: "#05060f", panel: "rgba(15,18,38,0.72)" },
+        gold: "#f5c451",
+        verified: "#4da3ff",
+        cream: "#f5efe0",
+      },
+      fontFamily: {
+        display: ["'Space Grotesk'", "system-ui", "sans-serif"],
+        body: ["'Inter'", "system-ui", "sans-serif"],
+      },
+      boxShadow: {
+        glow: "0 0 40px rgba(90,120,255,0.25)",
+        goldglow: "0 0 40px rgba(245,196,81,0.35)",
+      },
+    },
+  },
+  plugins: [],
+};
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { --bg-deep: #05060f; }
+html, body, #root { height: 100%; }
+body { font-family: 'Inter', system-ui, sans-serif; color: white; background: var(--bg-deep); overflow-x: hidden; }
+.theme-night { filter: brightness(0.85) saturate(0.85); }
+.theme-night body { background: #01010a; }
+
+@layer components {
+  .glass { @apply bg-[rgba(15,18,38,0.65)] backdrop-blur-xl border border-[rgba(120,140,255,0.15)] rounded-2xl; }
+  .btn-primary { @apply bg-white text-[#05060f] font-semibold rounded-xl px-5 py-2.5 hover:bg-cream transition-all duration-200 hover:shadow-glow disabled:opacity-40 disabled:cursor-not-allowed; }
+  .btn-ghost { @apply text-cream/80 hover:text-white transition-colors; }
+  .btn-gold { @apply bg-gold text-[#05060f] font-semibold rounded-xl px-5 py-2.5 hover:brightness-110 transition-all hover:shadow-goldglow; }
+  .card-hover { @apply transition-all duration-300 hover:-translate-y-1 hover:shadow-glow hover:border-[rgba(120,140,255,0.4)]; }
+  .input { @apply bg-black/40 border border-white/10 rounded-xl px-4 py-2.5 outline-none focus:border-gold transition-colors text-white placeholder-gray-500; }
+}
+create extension if not exists "uuid-ossp";
+create extension if not exists pgcrypto;
+
+-- ============ PROFILES ============
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  username text unique not null check (char_length(username) between 3 and 24),
+  avatar_url text,
+  gems integer not null default 0 check (gems >= 0),
+  is_verified boolean not null default false,
+  premium_until timestamptz,
+  equipped_frame_id uuid,
+  created_at timestamptz not null default now()
+);
+alter table public.profiles enable row level security;
+create policy "profiles_select_all" on public.profiles for select using (true);
+create policy "profiles_insert_own" on public.profiles for insert with check (auth.uid() = id);
+create policy "profiles_update_own" on public.profiles for update using (auth.uid() = id) with check (auth.uid() = id);
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.profiles (id, username)
+  values (new.id, coalesce(new.raw_user_meta_data->>'username', 'user_' || substr(new.id::text,1,8)));
+  return new;
+end $$;
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- ============ SETTINGS ============
+create table public.user_settings (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  theme text not null default 'dark' check (theme in ('dark','night')),
+  quality text not null default '720p' check (quality in ('360p','720p','1020p','fullhd')),
+  notify_polls boolean not null default true,
+  notify_rewards boolean not null default true
+);
+alter table public.user_settings enable row level security;
+create policy "settings_own" on public.user_settings for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- ============ POLLS ============
+create table public.polls (
+  id uuid primary key default uuid_generate_v4(),
+  question text not null,
+  category text not null,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+alter table public.polls enable row level security;
+create policy "polls_select_all" on public.polls for select using (true);
+
+create table public.poll_options (
+  id uuid primary key default uuid_generate_v4(),
+  poll_id uuid not null references public.polls(id) on delete cascade,
+  label text not null,
+  sort_order int not null default 0
+);
+alter table public.poll_options enable row level security;
+create policy "options_select_all" on public.poll_options for select using (true);
+
+create table public.poll_votes (
+  id uuid primary key default uuid_generate_v4(),
+  poll_id uuid not null references public.polls(id) on delete cascade,
+  option_id uuid not null references public.poll_options(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (poll_id, user_id)
+);
+alter table public.poll_votes enable row level security;
+create policy "votes_select_all" on public.poll_votes for select using (true);
+
+create or replace function public.cast_vote(p_poll uuid, p_option uuid)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'AUTH_REQUIRED'; end if;
+  if not exists (select 1 from poll_options where id = p_option and poll_id = p_poll)
+    then raise exception 'INVALID_OPTION'; end if;
+  insert into poll_votes (poll_id, option_id, user_id) values (p_poll, p_option, auth.uid());
+exception when unique_violation then raise exception 'ALREADY_VOTED';
+end $$;
+
+-- ============ BLOGS ============
+create table public.blogs (
+  id uuid primary key default uuid_generate_v4(),
+  slug text unique not null,
+  title text not null,
+  excerpt text,
+  content text not null,
+  author text not null default 'Nafay',
+  cover_url text,
+  published_at timestamptz not null default now()
+);
+alter table public.blogs enable row level security;
+create policy "blogs_select_all" on public.blogs for select using (true);
+
+-- ============ POETRY ============
+create table public.poetry (
+  id uuid primary key default uuid_generate_v4(),
+  title text not null,
+  author text not null default 'Nafay',
+  content text not null,
+  tags text[] not null default '{}',
+  likes int not null default 0,
+  created_by uuid references public.profiles(id),
+  created_at timestamptz not null default now()
+);
+alter table public.poetry enable row level security;
+create policy "poetry_select_all" on public.poetry for select using (true);
+create policy "poetry_insert_auth" on public.poetry for insert with check (auth.uid() is not null);
+
+create table public.poetry_favourites (
+  user_id uuid references public.profiles(id) on delete cascade,
+  poetry_id uuid references public.poetry(id) on delete cascade,
+  primary key (user_id, poetry_id)
+);
+alter table public.poetry_favourites enable row level security;
+create policy "fav_own" on public.poetry_favourites for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- ============ GEMS ============
+create table public.gems_transactions (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  delta integer not null,
+  reason text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.gems_transactions enable row level security;
+create policy "gems_select_own" on public.gems_transactions for select using (auth.uid() = user_id);
+
+-- ============ PREMIUM ============
+create table public.premium_memberships (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  granted_until timestamptz not null,
+  source text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.premium_memberships enable row level security;
+create policy "prem_select_own" on public.premium_memberships for select using (auth.uid() = user_id);
+
+-- ============ SPINNER ============
+create table public.spinner_outcomes (
+  id uuid primary key default uuid_generate_v4(),
+  label text not null,
+  weight numeric not null check (weight > 0),
+  reward_kind text,
+  reward_value jsonb,
+  sort_order int not null default 0
+);
+alter table public.spinner_outcomes enable row level security;
+create policy "spinner_select_all" on public.spinner_outcomes for select using (true);
+
+create table public.spin_history (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  outcome_id uuid not null references public.spinner_outcomes(id),
+  label text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.spin_history enable row level security;
+create policy "spin_hist_own" on public.spin_history for select using (auth.uid() = user_id);
+
+-- ============ RANDOM GIFT ============
+create table public.gift_weights (
+  id uuid primary key default uuid_generate_v4(),
+  label text not null,
+  weight numeric not null check (weight > 0),
+  reward_kind text not null,
+  reward_value jsonb,
+  sort_order int not null default 0
+);
+alter table public.gift_weights enable row level security;
+create policy "gift_w_select_all" on public.gift_weights for select using (true);
+
+create table public.reward_history (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  kind text not null,
+  label text not null,
+  payload jsonb,
+  created_at timestamptz not null default now()
+);
+alter table public.reward_history enable row level security;
+create policy "reward_hist_own" on public.reward_history for select using (auth.uid() = user_id);
+
+-- ============ REDEMPTION ============
+create table public.redemption_codes (
+  id uuid primary key default uuid_generate_v4(),
+  code_hash text unique not null,
+  reward_kind text not null,
+  reward_value jsonb not null,
+  single_use boolean not null default true,
+  used_by uuid references public.profiles(id),
+  used_at timestamptz,
+  created_at timestamptz not null default now()
+);
+alter table public.redemption_codes enable row level security;
+
+create table public.redemption_history (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  code_id uuid references public.redemption_codes(id),
+  reward_kind text not null,
+  reward_value jsonb,
+  created_at timestamptz not null default now()
+);
+alter table public.redemption_history enable row level security;
+create policy "redeem_hist_own" on public.redemption_history for select using (auth.uid() = user_id);
+
+-- ============ SHOP ============
+create table public.shop_items (
+  id uuid primary key default uuid_generate_v4(),
+  name text not null,
+  frame_key text not null unique,
+  price_gems int not null check (price_gems >= 0),
+  is_premium_only boolean not null default false,
+  sort_order int not null default 0
+);
+alter table public.shop_items enable row level security;
+create policy "shop_select_all" on public.shop_items for select using (true);
+
+create table public.user_inventory (
+  id uuid primary key default uuid_generate_v4(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  item_id uuid not null references public.shop_items(id) on delete cascade,
+  color text,
+  acquired_at timestamptz not null default now(),
+  unique (user_id, item_id)
+);
+alter table public.user_inventory enable row level security;
+create policy "inv_own" on public.user_inventory for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- ============ SECURITY-DEFINER RPCs ============
+create or replace function public.spin_wheel()
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_user uuid := auth.uid();
+  v_premium boolean;
+  v_cooldown interval;
+  v_last timestamptz;
+  v_total numeric;
+  v_pick numeric;
+  v_acc numeric := 0;
+  v_outcome record;
+begin
+  if v_user is null then raise exception 'AUTH_REQUIRED'; end if;
+  select (premium_until is not null and premium_until > now()) into v_premium from profiles where id = v_user;
+  v_cooldown := case when v_premium then interval '10 minutes' else interval '60 minutes' end;
+  select max(created_at) into v_last from spin_history where user_id = v_user;
+  if v_last is not null and now() - v_last < v_cooldown then
+    raise exception 'COOLDOWN:%', to_char(v_last + v_cooldown, 'YYYY-MM-DD"T"HH24:MI:SSOF');
+  end if;
+
+  select sum(weight) into v_total from spinner_outcomes;
+  v_pick := random() * v_total;
+  for v_outcome in select * from spinner_outcomes order by sort_order loop
+    v_acc := v_acc + v_outcome.weight;
+    exit when v_acc >= v_pick;
+  end loop;
+
+  insert into spin_history(user_id, outcome_id, label) values (v_user, v_outcome.id, v_outcome.label);
+
+  if v_outcome.reward_kind = 'verified' then
+    update profiles set is_verified = true where id = v_user;
+  elsif v_outcome.reward_kind = 'premium' then
+    update profiles set premium_until = greatest(coalesce(premium_until, now()), now()) + interval '3 days' where id = v_user;
+  end if;
+
+  return json_build_object('id', v_outcome.id, 'label', v_outcome.label, 'reward_kind', v_outcome.reward_kind);
+end $$;
+
+create or replace function public.grab_gift()
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_user uuid := auth.uid();
+  v_premium boolean;
+  v_total numeric;
+  v_pick numeric;
+  v_acc numeric := 0;
+  v_gift record;
+begin
+  if v_user is null then raise exception 'AUTH_REQUIRED'; end if;
+  select (premium_until is not null and premium_until > now()) into v_premium from profiles where id = v_user;
+  if not v_premium then raise exception 'PREMIUM_REQUIRED'; end if;
+
+  select sum(weight) into v_total from gift_weights;
+  v_pick := random() * v_total;
+  for v_gift in select * from gift_weights order by sort_order loop
+    v_acc := v_acc + v_gift.weight;
+    exit when v_acc >= v_pick;
+  end loop;
+
+  if v_gift.reward_kind = 'verified' then
+    update profiles set is_verified = true where id = v_user;
+  elsif v_gift.reward_kind = 'gems' then
+    update profiles set gems = gems + (v_gift.reward_value->>'amount')::int where id = v_user;
+    insert into gems_transactions(user_id, delta, reason) values (v_user, (v_gift.reward_value->>'amount')::int, 'gift');
+  elsif v_gift.reward_kind = 'premium' then
+    update profiles set premium_until = greatest(coalesce(premium_until, now()), now()) + (v_gift.reward_value->>'days')::int * interval '1 day' where id = v_user;
+  end if;
+
+  insert into reward_history(user_id, kind, label, payload) values (v_user, 'gift', v_gift.label, v_gift.reward_value);
+  return json_build_object('label', v_gift.label, 'reward_kind', v_gift.reward_kind, 'reward_value', v_gift.reward_value);
+end $$;
+
+create or replace function public.redeem_code(p_code text)
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_user uuid := auth.uid();
+  v_hash text;
+  v_code record;
+begin
+  if v_user is null then raise exception 'AUTH_REQUIRED'; end if;
+  v_hash := encode(digest(p_code || 'deepx_pepper_change_me', 'sha256'), 'hex');
+
+  select * into v_code from redemption_codes where code_hash = v_hash for update;
+  if not found then raise exception 'INVALID_CODE'; end if;
+  if v_code.single_use and v_code.used_by is not null then raise exception 'ALREADY_USED'; end if;
+
+  if v_code.reward_kind = 'gems' then
+    update profiles set gems = gems + (v_code.reward_value->>'amount')::int where id = v_user;
+    insert into gems_transactions(user_id, delta, reason) values (v_user, (v_code.reward_value->>'amount')::int, 'redeem:' || p_code);
+  elsif v_code.reward_kind = 'premium' then
+    if v_code.reward_value->>'forever' = 'true' then
+      update profiles set premium_until = '9999-12-31'::timestamptz where id = v_user;
+    else
+      update profiles set premium_until = greatest(coalesce(premium_until, now()), now()) + (v_code.reward_value->>'days')::int * interval '1 day' where id = v_user;
+    end if;
+  end if;
+
+  update redemption_codes set used_by = v_user, used_at = now() where id = v_code.id;
+  insert into redemption_history(user_id, code_id, reward_kind, reward_value) values (v_user, v_code.id, v_code.reward_kind, v_code.reward_value);
+
+  return json_build_object('reward_kind', v_code.reward_kind, 'reward_value', v_code.reward_value);
+end $$;
+
+create or replace function public.buy_item(p_item uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+  v_user uuid := auth.uid();
+  v_item record;
+  v_gems int;
+  v_premium boolean;
+begin
+  if v_user is null then raise exception 'AUTH_REQUIRED'; end if;
+  select * into v_item from shop_items where id = p_item;
+  if not found then raise exception 'ITEM_NOT_FOUND'; end if;
+  if v_item.is_premium_only then
+    select (premium_until is not null and premium_until > now()) into v_premium from profiles where id = v_user;
+    if not v_premium then raise exception 'PREMIUM_REQUIRED'; end if;
+  end if;
+  select gems into v_gems from profiles where id = v_user for update;
+  if v_gems < v_item.price_gems then raise exception 'INSUFFICIENT_GEMS'; end if;
+  update profiles set gems = gems - v_item.price_gems where id = v_user;
+  insert into gems_transactions(user_id, delta, reason) values (v_user, -v_item.price_gems, 'shop:' || v_item.name);
+  insert into user_inventory(user_id, item_id) values (v_user, p_item) on conflict do nothing;
+end $$;
+
+create or replace function public.equip_frame(p_item uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_user uuid := auth.uid();
+begin
+  if v_user is null then raise exception 'AUTH_REQUIRED'; end if;
+  if not exists (select 1 from user_inventory where user_id = v_user and item_id = p_item)
+    then raise exception 'NOT_OWNED'; end if;
+  update profiles set equipped_frame_id = p_item where id = v_user;
+end $$;
+
+create or replace function public.unequip_frame()
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'AUTH_REQUIRED'; end if;
+  update profiles set equipped_frame_id = null where id = auth.uid();
+end $$;
+VITE_SUPABASE_URL=https://YOUR-PROJECT.supabase.co
+VITE_SUPABASE_ANON_KEY=YOUR-ANON-KEY
+import { createClient } from "@supabase/supabase-js";
+
+const url = import.meta.env.VITE_SUPABASE_URL;
+const anon = import.meta.env.VITE_SUPABASE_ANON_KEY;
+
+export const supabase = createClient(url ?? "", anon ?? "");
+export type Profile = {
+  id: string;
+  username: string;
+  avatar_url: string | null;
+  gems: number;
+  is_verified: boolean;
+  premium_until: string | null;
+  equipped_frame_id: string | null;
+};
+import { createContext, useContext, useEffect, useState, ReactNode } from "react";
+import { User, Session } from "@supabase/supabase-js";
+import { supabase } from "../lib/supabase";
+import type { Profile } from "../lib/types";
+
+type Ctx = {
+  user: User | null;
+  session: Session | null;
+  profile: Profile | null;
+  loading: boolean;
+  refreshProfile: () => Promise<void>;
+  isPremium: boolean;
+};
+
+const AuthCtx = createContext<Ctx>({
+  user: null, session: null, profile: null, loading: true,
+  refreshProfile: async () => {}, isPremium: false,
+});
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  async function loadProfile(uid: string) {
+    const { data } = await supabase.from("profiles").select("*").eq("id", uid).single();
+    setProfile(data as Profile | null);
+  }
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+      setUser(data.session?.user ?? null);
+      if (data.session?.user) loadProfile(data.session.user.id).finally(() => setLoading(false));
+      else setLoading(false);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => {
+      setSession(s); setUser(s?.user ?? null);
+      if (s?.user) loadProfile(s.user.id); else setProfile(null);
+    });
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  const refreshProfile = async () => { if (user) await loadProfile(user.id); };
+  const isPremium = !!profile?.premium_until && new Date(profile.premium_until) > new Date();
+
+  return (
+    <AuthCtx.Provider value={{ user, session, profile, loading, refreshProfile, isPremium }}>
+      {children}
+    </AuthCtx.Provider>
+  );
+}
+
+export const useAuth = () => useContext(AuthCtx);
+export function CosmicBackground() {
+  return (
+    <div className="fixed inset-0 -z-10 overflow-hidden">
+      <div className="absolute inset-0 bg-cover bg-center"
+        style={{ backgroundImage: "url('https://images.unsplash.com/photo-1462331940025-496dfbfc7564?auto=format&fit=crop&w=2400&q=80')" }} />
+      <div className="absolute inset-0 bg-[#05060f]/70" />
+      <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#05060f]/50 to-[#05060f]" />
+      <div className="stars absolute inset-0" />
+      <style>{`
+        .stars {
+          background-image:
+            radial-gradient(1px 1px at 20% 30%, white, transparent),
+            radial-gradient(1px 1px at 60% 70%, white, transparent),
+            radial-gradient(1px 1px at 80% 20%, white, transparent),
+            radial-gradient(1px 1px at 40% 80%, white, transparent),
+            radial-gradient(1.5px 1.5px at 90% 50%, white, transparent),
+            radial-gradient(1px 1px at 10% 60%, white, transparent);
+          background-repeat: repeat;
+          background-size: 200px 200px;
+          animation: drift 120s linear infinite;
+          opacity: 0.6;
+        }
+        @keyframes drift { from { background-position: 0 0; } to { background-position: 400px 400px; } }
+        @media (prefers-reduced-motion: reduce) { .stars { animation: none; } }
+      `}</style>
+    </div>
+  );
+}
+import { Link, useNavigate } from "react-router-dom";
+import { useState } from "react";
+import { useAuth } from "../context/AuthContext";
+import { supabase } from "../lib/supabase";
+
+const links = [
+  { to: "/", label: "Home" },
+  { to: "/polls", label: "Polls" },
+  { to: "/poetry", label: "Poetry" },
+  { to: "/blogs", label: "Blogs" },
+  { to: "/spinner", label: "Spinner" },
+  { to: "/shop", label: "Shop" },
+  { to: "/premium", label: "Premium" },
+];
+
+export function Navbar() {
+  const { user, profile, isPremium } = useAuth();
+  const [open, setOpen] = useState(false);
+  const nav = useNavigate();
+
+  const toggleTheme = () => {
+    const isNight = document.documentElement.classList.toggle("theme-night");
+    localStorage.setItem("deepx-theme", isNight ? "night" : "dark");
+  };
+
+  const logout = async () => { await supabase.auth.signOut(); nav("/"); };
+
+  return (
+    <nav className="sticky top-0 z-40 glass mx-4 mt-4 px-4 py-3 flex items-center justify-between">
+      <Link to="/" className="font-display font-bold text-xl tracking-tight">
+        Deep<span className="text-gold">X</span>
+      </Link>
+      <div className="hidden lg:flex items-center gap-5">
+        {links.map((l) => (
+          <Link key={l.to} to={l.to} className="btn-ghost text-sm">{l.label}</Link>
+        ))}
+      </div>
+      <div className="flex items-center gap-3">
+        <button onClick={toggleTheme} title="Toggle night mode" className="text-cream/70 hover:text-white">🌙</button>
+        {user ? (
+          <>
+            <span className="hidden md:inline text-sm text-cream/80">
+              {profile?.username}
+              {isPremium && <span className="text-gold ml-1">👑</span>}
+              {profile?.is_verified && <span className="text-verified ml-1">✓</span>}
+              <span className="text-gold ml-2">{profile?.gems ?? 0} 💎</span>
+            </span>
+            <Link to="/profile" className="btn-ghost text-sm hidden sm:inline">Profile</Link>
+            <Link to="/settings" className="btn-ghost text-sm hidden sm:inline">Settings</Link>
+            <button onClick={logout} className="btn-primary text-sm">Logout</button>
+          </>
+        ) : (
+          <>
+            <Link to="/login" className="btn-ghost text-sm">Login</Link>
+            <Link to="/register" className="btn-primary text-sm">Sign up</Link>
+          </>
+        )}
+        <button className="lg:hidden" onClick={() => setOpen(!open)} aria-label="Menu">☰</button>
+      </div>
+      {open && (
+        <div className="absolute top-full left-4 right-4 mt-2 glass p-4 flex flex-col gap-3 lg:hidden">
+          {links.map((l) => (
+            <Link key={l.to} to={l.to} onClick={() => setOpen(false)} className="btn-ghost">{l.label}</Link>
+          ))}
+          {user && (
+            <>
+              <Link to="/profile" onClick={() => setOpen(false)} className="btn-ghost">Profile</Link>
+              <Link to="/settings" onClick={() => setOpen(false)} className="btn-ghost">Settings</Link>
+            </>
+          )}
+        </div>
+      )}
+    </nav>
+  );
+}
+import { Link } from "react-router-dom";
+
+export function Footer() {
+  return (
+    <footer className="glass mx-4 mb-4 mt-16 px-6 py-8">
+      <div className="flex flex-col md:flex-row justify-between gap-6">
+        <div>
+          <h3 className="font-display font-bold text-lg">DeepX by Nafay</h3>
+          <p className="text-sm text-gray-400 mt-1">Created with creativity, technology, and imagination.</p>
+        </div>
+        <div className="flex gap-8 text-sm">
+          <div className="flex flex-col gap-2">
+            <Link to="/about" className="btn-ghost">About</Link>
+            <Link to="/blogs" className="btn-ghost">Blogs</Link>
+            <Link to="/contact" className="btn-ghost">Contact</Link>
+          </div>
+          <div className="flex flex-col gap-2">
+            <Link to="/privacy" className="btn-ghost">Privacy Policy</Link>
+            <Link to="/terms" className="btn-ghost">Terms of Service</Link>
+          </div>
+        </div>
+      </div>
+    </footer>
+  );
+}
+import { createContext, useContext, useState, ReactNode } from "react";
+
+type Toast = { id: number; msg: string; kind: "ok" | "err" };
+const ToastCtx = createContext<(msg: string, kind?: "ok" | "err") => void>(() => {});
+
+export function ToastProvider({ children }: { children: ReactNode }) {
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const push = (msg: string, kind: "ok" | "err" = "ok") => {
+    const id = Date.now();
+    setToasts((t) => [...t, { id, msg, kind }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3500);
+  };
+  return (
+    <ToastCtx.Provider value={push}>
+      {children}
+      <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-2">
+        {toasts.map((t) => (
+          <div key={t.id}
+            className={`glass px-4 py-3 text-sm shadow-glow ${t.kind === "err" ? "border-red-400/40 text-red-200" : "border-emerald-400/40 text-emerald-100"}`}>
+            {t.msg}
+          </div>
+        ))}
+      </div>
+    </ToastCtx.Provider>
+  );
+}
+
+export const useToast = () => useContext(ToastCtx);
+import { Link } from "react-router-dom";
+
+const cards = [
+  { to: "/polls", title: "Polls", icon: "📊", desc: "Vote on fun questions" },
+  { to: "/poetry", title: "Poetry", icon: "✍️", desc: "Read & share poems" },
+  { to: "/blogs", title: "Blogs", icon: "📖", desc: "Stories and articles" },
+  { to: "/spinner", title: "Spinner Wheel 🎡", icon: "🎡", desc: "Spin for rewards" },
+  { to: "/gift", title: "Random Gift", icon: "🎁", desc: "Premium members only", premium: true },
+  { to: "/shop", title: "Shop", icon: "🛍️", desc: "Avatar frames & more" },
+  { to: "/redeem", title: "Redeem Gems & Items", icon: "💎", desc: "Enter a code" },
+  { to: "/premium", title: "Premium Membership", icon: "👑", desc: "Unlock everything" },
+];
+
+export default function Home() {
+  return (
+    <main className="max-w-6xl mx-auto px-4 pt-16 pb-8">
+      <section className="text-center mb-16">
+        <h1 className="font-display text-5xl md:text-7xl font-bold tracking-tight">
+          DeepX <span className="text-gold">by Nafay</span>
+        </h1>
+        <p className="mt-6 text-gray-300 max-w-2xl mx-auto leading-relaxed">
+          Welcome to DeepX — a universe of creativity, ideas, stories, poetry, and entertainment.
+          Created by Nafay, built for people who love expressing themselves.
+        </p>
+      </section>
+      <section className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+        {cards.map((c) => (
+          <
